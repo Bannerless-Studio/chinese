@@ -2628,16 +2628,25 @@ function pairState(rec, pair, held){
   return { s: pairBoot(dayS(rec), held), a: rec && typeof rec.u === "number" && isFinite(rec.u) ? rec.u : 0, boot: true };
 }
 // One answer in a pair. s0: the record's streak before this answer, held as pairState (the start of
-// a pair never answered). A miss sets the pair to 0; a right answer adds one, a choice answer only up
-// to PAIR_HOLD; a pair already answered this session (sn) gains nothing more (the in-drill retry).
+// a pair never answered). A miss sets the pair to 0 (or steps back by 1, capped below PAIR_KNOWN,
+// under adaptive mode); a right answer adds one, a choice answer only up to PAIR_HOLD (under
+// adaptive mode, a clean production hit from s >= 1 promotes straight to PAIR_KNOWN); a pair
+// already answered this session (sn) gains nothing more (the in-drill retry).
 // tier (freqTiers): a peripheral unit boots without the held exception, as pairCharCand plans it.
-function notePair(rec, pair, ok, prod, sn, s0, held, tier){
+function notePair(rec, pair, ok, prod, sn, s0, held, tier, adaptive){
   if(tier === FT_PERIPHERAL) held = undefined;
   if(!isObj(rec) || !PAIRS.includes(pair)) return false;
   const e = isObj(rec.p) ? pairEntry(rec.p[pair]) : null;
   const s = e ? e[0] : pairBoot(typeof s0 === "number" ? s0 : 0, held);
   const again = !!e && sn > 0 && e[1] === sn;
-  const ns = !ok ? 0 : !again && (prod || s < PAIR_HOLD) ? s + 1 : s;
+  let ns;
+  if(!ok){
+    ns = adaptive ? (again ? s : Math.min(Math.max(0, s - 1), PAIR_KNOWN - 1)) : 0;
+  } else if(!again && (prod || s < PAIR_HOLD)){
+    ns = adaptive && prod && s >= 1 && s < PAIR_KNOWN ? PAIR_KNOWN : s + 1;
+  } else {
+    ns = s;
+  }
   if(!isObj(rec.p)) rec.p = {};
   rec.p[pair] = [ns, sn > 0 ? sn : 0];
   return true;
@@ -3261,10 +3270,96 @@ function storyFirstConfig(pack){
   };
 }
 const storyFirstOn = pack => !!storyFirstConfig(pack);
-function effCharCfg(pack){
+const ADAPTIVE_WINDOW = 30, ADAPTIVE_MIN = 12;
+const ADAPTIVE_LEARN_MIN = 3, ADAPTIVE_LEARN_MAX = 12;
+const ADAPTIVE_CHAR_MIN = 3, ADAPTIVE_CHAR_MAX = 10;
+// Rolling first-attempt revision outcomes (prog.ap: last ADAPTIVE_WINDOW 0/1 results).
+// Unknown top-level fields on prog are ignored by validateProgShape, keeping backwards compatibility.
+function noteAdaptive(prog, pack, ok){
+  if(!storyFirstOn(pack) || !isObj(prog)) return false;
+  const ap = Array.isArray(prog.ap) ? prog.ap.filter(v => v === 0 || v === 1) : [];
+  ap.push(ok ? 1 : 0);
+  prog.ap = ap.length > ADAPTIVE_WINDOW ? ap.slice(ap.length - ADAPTIVE_WINDOW) : ap;
+  return true;
+}
+function adaptiveStats(prog){
+  const ap = prog && Array.isArray(prog.ap) ? prog.ap.filter(v => v === 0 || v === 1) : [];
+  const n = ap.length;
+  const right = n ? ap.reduce((a, b) => a + b, 0) : 0;
+  const sn = daySn(prog);
+  let pending = 0;
+  const da = prog && isObj(prog.day) && isObj(prog.day.a) ? prog.day.a : null;
+  if(da){
+    Object.keys(da).forEach(k => {
+      if(k[0] !== "w" && k[0] !== "c") return;
+      if(dayPending(da[k], sn)) pending++;
+    });
+  }
+  return { n, right, acc: n ? right / n : null, pending };
+}
+function adaptivePace(prog, pack, words, units, charsOn){
+  const sf = storyFirstConfig(pack);
+  if(!sf) return null;
+  const base = sf.learnSize, cbase = sf.charSize;
+  const st = adaptiveStats(prog);
+  let learnSize = base;
+  if(st.n >= ADAPTIVE_MIN){
+    const acc = st.acc;
+    if(acc >= 0.92 && st.n >= 24) learnSize = 12;
+    else if(acc >= 0.88 && st.n >= 20) learnSize = 10;
+    else if(acc >= 0.82 && st.n >= 16) learnSize = 8;
+    else if(acc >= 0.75) learnSize = 6;
+    else if(acc >= 0.65) learnSize = base;
+    else learnSize = ADAPTIVE_LEARN_MIN;
+    learnSize = Math.max(ADAPTIVE_LEARN_MIN, Math.min(ADAPTIVE_LEARN_MAX, learnSize));
+    if(st.pending >= 22) learnSize = Math.min(learnSize, ADAPTIVE_LEARN_MIN);
+    else if(st.pending >= 16) learnSize = Math.min(learnSize, Math.max(base, 4));
+    else if(st.pending >= 10) learnSize = Math.min(learnSize, 8);
+  }
+  const rawChar = charsConfig(pack);
+  const charMax = rawChar ? Math.min(ADAPTIVE_CHAR_MAX, rawChar.setSize) : ADAPTIVE_CHAR_MAX;
+  const charSize = st.n >= ADAPTIVE_MIN
+    ? Math.max(ADAPTIVE_CHAR_MIN, Math.min(charMax, Math.round(cbase * (learnSize / Math.max(1, base)))))
+    : Math.min(cbase, charMax);
+  const hasChars = !!(charsOn && rawChar);
+  const ws = Array.isArray(words) ? words : [];
+  const recs = prog && isObj(prog.w) ? prog.w : {};
+  const bw = knownCtx(pack, units);
+  let dueWords = 0, smDue = 0, dueChars = 0;
+  for(const w of ws){
+    const r = recs[w.id];
+    if(!r) continue;
+    const k = knownBarAt(wordTier(w, pack));
+    if(!wordKnownP(r, w, pack, prog, bw)) dueWords++;
+    if(wordPairs(w, pack).includes("sm") && pairState(r, "sm").s < k) smDue++;
+  }
+  if(hasChars && Array.isArray(units)){
+    const cr = charRecs(prog);
+    for(const u of units){ if(cr[u.id] && !unitDone(cr[u.id], u, pack, ws)) dueChars++; }
+  }
+  const hasPool = ws.length > 0;
+  const held = hasPool && !!levelGateHold(ws, pack, prog, units);
+  const struggling = held || (st.n >= ADAPTIVE_MIN && (st.acc < 0.70 || st.pending >= 14));
+  const revCap = struggling
+    ? (hasChars ? 18 : 15)
+    : learnSize >= 12 ? (hasChars ? 18 : 14)
+    : learnSize >= 8 ? (hasChars ? 15 : 12)
+    : learnSize >= 6 ? (hasChars ? 14 : 11)
+    : (hasChars ? 12 : 10);
+  const listenCap = struggling ? 8 : learnSize >= 12 ? 10 : learnSize >= 8 ? 8 : 6;
+  const recallCap = struggling ? 10 : learnSize >= 12 ? 12 : learnSize >= 8 ? 10 : learnSize >= 6 ? 8 : 6;
+  const sentences = learnSize >= 8 ? 6 : 5;
+  const dueTotal = dueWords + dueChars + st.pending;
+  const review = hasPool ? Math.min(revCap, Math.max(6, dueTotal + (hasChars ? 5 : 3))) : revCap;
+  const listen = hasPool ? Math.min(listenCap, Math.max(4, smDue + 2)) : listenCap;
+  const recall = hasPool ? Math.min(recallCap, Math.max(4, dueTotal + 2)) : recallCap;
+  return { learnSize, charSize, review, listen, recall, sentences, acc: st.acc, n: st.n, pending: st.pending };
+}
+function effCharCfg(pack, prog){
   const cfg = charsConfig(pack), sf = storyFirstConfig(pack);
   if(!cfg || !sf) return cfg;
-  const setSize = Math.min(cfg.setSize, sf.charSize);
+  const ap = prog ? adaptivePace(prog, pack) : null;
+  const setSize = Math.min(cfg.setSize, ap ? ap.charSize : sf.charSize);
   const ramp = cfg.ramp ? cfg.ramp.filter(x => x < setSize) : null;
   const out = Object.assign({}, cfg, { setSize });
   if(ramp && ramp.length) out.ramp = ramp; else delete out.ramp;
@@ -3335,7 +3430,7 @@ function storyLearnPlan(passages, words, pack, prog, units){
   const nn = nextNewSet(words, pack, prog);
   if(!nn) return null;
   const lv = nn.lv, p = prog || {};
-  const cfg = storyFirstConfig(pack), size = cfg.learnSize;
+  const cfg = storyFirstConfig(pack), pace = adaptivePace(p, pack, words, units), size = pace ? pace.learnSize : cfg.learnSize;
   const done = (isObj(p.read) && isObj(p.read.done)) ? p.read.done : {};
   const lset = new Set(learnedWords(words, pack, p).map(w => w.id));
   const wm = wordMapOf(words);
@@ -4237,7 +4332,7 @@ function nextStage(pack, words, units, prog, sunits){
 const lagOn = pack => { const c = charsConfig(pack); return !!(c && c.learn === "lag"); };
 function lagUnits(pack, words, units, prog){ return newCharUnits(units, learnedWords(words, pack, prog || {}), prog, pack, Infinity); }
 function lagStage(pack, words, units, prog, path){
-  const cfg = effCharCfg(pack), el = lagUnits(pack, words, units, prog);
+  const cfg = effCharCfg(pack, prog), el = lagUnits(pack, words, units, prog);
   const w = (path || stagePath(pack, words, units, prog)).find(s => s.kind === "words" && !s.done && !s.gated) || null;
   if(cfg.start && w && learnedWords(words, pack, prog || {}).length < cfg.start) return w;
   const n = cfg.ramp ? lagLevelUnits(pack, el).length : el.length;
@@ -4268,7 +4363,7 @@ function lagSize(cfg, units, prog, pack, el){
   return pos ? pos.size : cfg.setSize;
 }
 function lagCharSet(pack, words, units, prog, ids){
-  const cfg = effCharCfg(pack), all = units || [], recs = charRecs(prog);
+  const cfg = effCharCfg(pack, prog), all = units || [], recs = charRecs(prog);
   const el = lagUnits(pack, words, all, prog);
   let list = cfg.ramp ? lagLevelUnits(pack, el).slice(0, lagSize(cfg, all, prog, pack, el)) : el.slice(0, lagSize(cfg, all, prog));
   if(ids){ const by = new Map(all.map(u => [u.id, u])); list = Array.isArray(ids) ? ids.map(id => by.get(id)) : []; if(!list.every(Boolean)) return null; }
@@ -4637,7 +4732,8 @@ function todaySnapshot(pack, words, units, prog, sunits){
   const stage = nextStage(pack, words, units, prog, sunits);
   const cset = stage && stage.kind === "chars" ? (stage.lag ? lagCharSet(pack, words, units, prog) : nextCharSet(stage.levels, units, pack, prog)) : null;
   const started = charsStarted(pack, words, units, prog, sunits);
-  const snap = { stage, cset, charsStarted: started, reviewSize: started ? REVIEW_SIZE_CHARS : REVIEW_SIZE, choice: showCharChoice(pack, words, units, prog, sunits) };
+  const ap = storyFirstOn(pack) ? adaptivePace(prog, pack, words, units, started) : null;
+  const snap = { stage, cset, charsStarted: started, reviewSize: ap ? ap.review : (started ? REVIEW_SIZE_CHARS : REVIEW_SIZE), choice: showCharChoice(pack, words, units, prog, sunits) };
   const scfg = scriptActive(pack, sunits) ? scriptConfig(pack) : null; // no units: the flag-off snapshot
   if(scfg){
     const onScript = !!(stage && stage.kind === "script");
@@ -5761,6 +5857,7 @@ const API = { shuffle, escapeHtml, gloss, firstTwoWords, normKey,
   PRODUCTION_KINDS, MISS_KINDS, applyMissedKinds, markMissKind, REVIEW_SIZE, REVIEW_PRODUCTION_SHARE, kindMix, buildReviewPlan, buildRecallPlan, sentenceKind,
   READ_UNLOCK, READ_WEIGHT, READ_REREAD_DAYS, readState, readingLevels, updateReadUnlocks, suggestPassage, nextReadItem, readPassMode, passageForPass, listenAudioOnly, passageLength, passageSegments,
   STORY_LEARN_SIZE, STORY_CHAR_SIZE, STORY_READ_READY, STORY_TAP_CAP, storyFirstConfig, storyFirstOn, passageFamiliarity, storyLearnPlan, storyNextPassage, storyCatalog, capPassageWeakWords, markWordKnown,
+  ADAPTIVE_WINDOW, ADAPTIVE_MIN, ADAPTIVE_LEARN_MIN, ADAPTIVE_LEARN_MAX, ADAPTIVE_CHAR_MIN, ADAPTIVE_CHAR_MAX, noteAdaptive, adaptiveStats, adaptivePace,
   gradeQuestion, passageWeakWords, applyWeakWords, markPassageDone, readingStats, readingSpeed, readTimeKeep, passageUnits, progressMapOn, progressMapGoals, progressPosition, goalPosition, goalPositions, levelPosition, currentGoal, GOAL_DONE, recordProgressMap, sessionsToGo, PM_KEEP, sessionsToGoX, levelOpensIn, etaGain, etaKnown, etaCurveAt, etaPlaced, SETTLED, levelSettled, unitAtTarget, progressTotals, progressVisit, progressDeltas, noteProgressVisit, recentMisses, WEEK_SESSIONS,
   CHARS_PROG_VERSION, CHAR_SET_SIZE, CHAR_MASTERED, CHAR_BARE, REVIEW_SIZE_CHARS, CHAR_KINDS, charsConfig,
   BARE_PAIR, BARE_BOOST, bareBoost, bareByPairOn, wordKnownBare, pairBare, pairJudge, defaultCharsProg, validateCharsShape, normalizeCharsProg, ensureChars, charRecs, markChar, settleUnitProv, answerCharChoice, setCharOrder, seedCharOrder, charOrder, setCharMode, typedBareOn, TYPED_WRITTEN_KINDS, typedUnitWords, markUnitTyped, bareWord, typedUnitDue,
@@ -5962,21 +6059,25 @@ function wordRetry(id, ok){
   if(!D) return false; const dn = D.down || (D.down = []); if(dn.includes(id)) return true;
   if(!ok && ((prog.w[id] || {}).s || 0) >= VC.WORD_HOLD) dn.push(id); return false;
 }
-function markWord(id, ok, kind, reqKind){ const fresh = !prog.w[id]; VC.ensureWordRec(prog, WORDS, PACK, id); if(fresh && VC.daySn(prog)) prog.w[id].f = VC.daySn(prog); const s0 = prog.w[id].s; VC.markWordRec(prog.w, id, ok, kind, reqKind, PACK, { retry: wordRetry(id, ok), typable: typedWordFits(WORDS_BY_ID[id]) }); if(kind === "type" && todayStepState) typedSession.add(id); pairNoteWord(id, ok, kind, s0); VC.settleProv(prog.w[id], WORDS_BY_ID[id], PACK); VC.critSettle(prog, id, WORDS_BY_ID[id], PACK, ok); dayNote("w:" + id, kind, ok); store.save(); }
+const isRetryAns = ok => !!(ANS_IT && D && D.miss && (ok ? D.miss.includes(ANS_IT) : D.miss.indexOf(ANS_IT) !== D.miss.lastIndexOf(ANS_IT))) || !!(ANS_IT && ANS_IT.rz && ANS_IT.rz.from);
+const sfPace = charsOn => STORY_FIRST ? VC.adaptivePace(prog, PACK, WORDS, CHAR_LIST, charsOn) : null;
+function markWord(id, ok, kind, reqKind){ const fresh = !prog.w[id]; const sameSessNew = fresh || (prog.w[id] && prog.w[id].f === VC.daySn(prog)); VC.ensureWordRec(prog, WORDS, PACK, id); if(fresh && VC.daySn(prog)) prog.w[id].f = VC.daySn(prog); const s0 = prog.w[id].s; VC.markWordRec(prog.w, id, ok, kind, reqKind, PACK, { retry: wordRetry(id, ok), typable: typedWordFits(WORDS_BY_ID[id]) }); if(kind === "type" && todayStepState) typedSession.add(id); pairNoteWord(id, ok, kind, s0); VC.settleProv(prog.w[id], WORDS_BY_ID[id], PACK); VC.critSettle(prog, id, WORDS_BY_ID[id], PACK, ok); if(STORY_FIRST && !sameSessNew && !isRetryAns(ok)) VC.noteAdaptive(prog, PACK, ok); dayNote("w:" + id, kind, ok); store.save(); }
 // Cloze: the sentence item keeps r/w/s; only the blanked word's missed kind changes.
 // Pairs: a cloze miss is a miss of the word's meaning -> written pair; a right cloze moves no pair.
-function markGapWord(id, ok, kind){ const k = VC.markMissKind(prog.w, id, ok, kind); if(!ok && prog.w[id]) VC.notePair(prog.w[id], "wm", false, false, VC.daySn(prog)); if(dayNote("w:" + id, "gap", ok) || k) store.save(); }
+function markGapWord(id, ok, kind){ const k = VC.markMissKind(prog.w, id, ok, kind); if(!ok && prog.w[id]) VC.notePair(prog.w[id], "wm", false, false, VC.daySn(prog), undefined, undefined, VC.wordTier(WORDS_BY_ID[id], PACK), STORY_FIRST); if(dayNote("w:" + id, "gap", ok) || k) store.save(); }
 function markSentence(id, ok, kind){ VC.markRec(prog.s, id, ok, false); dayNote("s:" + id, kind, ok); store.save(); }
 // Returns whether the answer can move the unit's streak (a held unit's right choice answer cannot).
 function markChar(unitId, ok, kind){
   const held = !!(TYPED_UNITS && TYPED_UNITS.has(unitId)), rec = VC.charRecs(prog)[unitId];
+  const sameSessNew = !rec || rec.f === VC.daySn(prog);
   const moves = !(held && rec && (rec.s || 0) >= CHAR_CFG.mastered);
   if(VC.daySn(prog) && !VC.charRecs(prog)[unitId]) VC.ensureChars(prog).c[unitId] = {r:0,w:0,s:0,f:VC.daySn(prog)};
   const s0 = rec ? rec.s : 0, due = held && !!rec && (rec.s || 0) >= CHAR_CFG.mastered && (rec.s || 0) < CHAR_CFG.bare;
   VC.markChar(prog, unitId, ok, PACK, held);
   // Pairs: a hard choice is the production answer of a pair the unit cannot be typed in now.
   const pr = VC.PAIR_OF_KIND[kind];
-  if(pr) VC.notePair(VC.charRecs(prog)[unitId], pr, ok, VC.PAIR_HARD.includes(kind) && !(due && VC.pairTypedKinds(PACK, pr).some(k => VC.TYPED_WRITTEN_KINDS.includes(k) && typedKindFits(TYPED_UNITS.get(unitId), k))), VC.daySn(prog), s0, VC.pairUnitHeld(PACK), unitTierOf(unitId));
+  if(pr) VC.notePair(VC.charRecs(prog)[unitId], pr, ok, VC.PAIR_HARD.includes(kind) && !(due && VC.pairTypedKinds(PACK, pr).some(k => VC.TYPED_WRITTEN_KINDS.includes(k) && typedKindFits(TYPED_UNITS.get(unitId), k))), VC.daySn(prog), s0, VC.pairUnitHeld(PACK), unitTierOf(unitId), STORY_FIRST);
+  if(STORY_FIRST && !sameSessNew && !isRetryAns(ok)) VC.noteAdaptive(prog, PACK, ok);
   dayNote("c:" + unitId, kind, ok); store.save(); return moves;
 }
 // characters.bareBy "typed": a written-side typed answer also answers the word's unit. The in-drill
@@ -5987,7 +6088,7 @@ function markUnitTyped(it, id, ok){
   const u0 = VC.unitByWord(CHAR_LIST).get(id), s0 = u0 ? (VC.charRecs(prog)[u0.id] || {}).s : 0;
   const u = VC.markUnitTyped(prog, CHAR_LIST, PACK, id, ok);
   const up = typedPairOf(it && it.rz) || "wm";
-  if(u){ if(it) it.cueUnit = u.id; VC.notePair(VC.charRecs(prog)[u.id], up, ok, true, VC.daySn(prog), s0, VC.pairUnitHeld(PACK), unitTierOf(u.id)); dayNote("c:" + u.id, "type", ok); store.save(); }
+  if(u){ if(it) it.cueUnit = u.id; VC.notePair(VC.charRecs(prog)[u.id], up, ok, true, VC.daySn(prog), s0, VC.pairUnitHeld(PACK), unitTierOf(u.id), STORY_FIRST); dayNote("c:" + u.id, "type", ok); store.save(); }
 }
 // docs/PACK_SCHEMA.md "dayAware": today's answers steer the day's later plans.
 const dayToday = () => todayISO();
@@ -6009,7 +6110,7 @@ function pairNoteWord(id, ok, kind, s0){
   const pair = tp && (kind === "type" || fb) ? tp : VC.PAIR_OF_KIND[kind] || (kind === "type" ? "wm" : null);
   if(!pair || !prog.w[id]) return;
   const prod = tp && (kind === "type" || fb) ? !fb : kind === "type" || (VC.PAIR_HARD.includes(kind) && !(TYPING || PRON_TYPING ? VC.pairTypedKinds(PACK, pair).some(k => typedKindFits(w, k)) : false));
-  VC.notePair(prog.w[id], pair, ok, prod, VC.daySn(prog), s0, undefined, VC.wordTier(w, PACK));
+  VC.notePair(prog.w[id], pair, ok, prod, VC.daySn(prog), s0, undefined, VC.wordTier(w, PACK), STORY_FIRST);
 }
 // The kinds a word / sentence can be shown in on this device: planners never route a miss to a
 // kind the item builder would swap out (no voice, no blank), and such a miss settles as
@@ -7075,7 +7176,7 @@ const sessStore = (() => {
 // while the page is still parsing, when boot resumes. A page built without it falls back to
 // the trailing <!--ve-build--> marker, read once parsing is over; dev mode has neither. A pack
 // fingerprint is added either way.
-const VE_BUILD = "2223503441-2551220";
+const VE_BUILD = "1648540712-2557371";
 const SESSION_PACK_FP = VC.sessionHash(JSON.stringify([PACK, WORDS.map(w => w.id), SENTENCES.length, PASSAGE_LIST.map(p => p.id), CHAR_LIST.length, LESSON_LIST.length]));
 let sessBuildMark = /^__VE_/.test(VE_BUILD) ? null : VE_BUILD;
 function sessionBuild(){
@@ -7360,6 +7461,7 @@ function sessionRecord(){
     if(STORY_FIRST){
       if(t.sfTargetPid) rec.today.sfPid = t.sfTargetPid;
       if(Array.isArray(t.sfLearnIds) && t.sfLearnIds.length) rec.today.sfIds = t.sfLearnIds.slice();
+      if(t.sfLearnTarget) rec.today.sfN = t.sfLearnTarget;
       if(t.sfStoryPid) rec.today.sfSPid = t.sfStoryPid;
       if(t.sfStoryMode) rec.today.sfSMode = t.sfStoryMode;
       if(t.sfStoryWarmup) rec.today.sfSWarm = true;
@@ -7415,6 +7517,7 @@ function sessionResume(forTab){
       if(t.hasRead) today.read = t.read ? Object.assign({}, t.read, { p: passageById(t.read.p) }) : null;
       if(t.sfPid) today.sfTargetPid = t.sfPid;
       if(Array.isArray(t.sfIds)) today.sfLearnIds = t.sfIds.filter(id => typeof id === "string");
+      if(Number.isInteger(t.sfN) && t.sfN > 0) today.sfLearnTarget = t.sfN;
       if(t.sfSPid) today.sfStoryPid = t.sfSPid;
       if(t.sfSMode) today.sfStoryMode = t.sfSMode;
       if(t.sfSWarm) today.sfStoryWarmup = true;
@@ -7658,14 +7761,14 @@ function patternItems(n, psn, skip){
 }
 // The plan line's pattern count, planned as the step plans: a parked Today session continues at its own
 // sn skipping the patterns it already planned; a new one runs at sn + 1.
-function patternPlanCount(){
+function patternPlanCount(n){
   const rec = sessStore.get("today"), parked = rec && rec.today && !VC.sessionStale(rec, { build: sessionBuild(), fp: [rec.fp], now: Date.now() });
   const psn = VC.daySn(prog) + (parked ? 0 : 1), skip = parked && Array.isArray(rec.today.pt) ? new Set(rec.today.pt) : undefined;
-  return VC.patternPick(VC.openPatterns(prog, PACK, PATTERN_LIST, WORDS), prog, VC.patternCount(8), psn, skip).length;
+  return VC.patternPick(VC.openPatterns(prog, PACK, PATTERN_LIST, WORDS), prog, VC.patternCount(n || 8), psn, skip).length;
 }
-function todayPatternItems(){
+function todayPatternItems(n){
   if(!PATTERNS_ON) return [];
-  const its = patternItems(VC.patternCount(8), VC.daySn(prog), patternSession);
+  const its = patternItems(VC.patternCount(n || 8), VC.daySn(prog), patternSession);
   its.forEach(it => patternSession.add(it.key.slice(2)));
   return its;
 }
@@ -7973,7 +8076,7 @@ function charChoiceHTML(){
   return `<div class="stmt" id="charChoice">${T("charChoiceText", "{label} next: learn to recognise the written form of the words you already know. Or go on to {next} first and do {label} after {after}. You can change this later in Progress.", { label: L, next: N, after: top ? ui(top) : T("charChoiceIt", "it", null, true) }, true)}<button class="next" id="choiceStart" style="margin-top:8px">${T("startStageBtn", "Start {label}", { label: L }, true)}</button><button class="ghost" id="choiceSkip" style="margin-top:8px">${T("skipToStageBtn", "Skip to {label}", { label: N }, true)}</button></div>`;
 }
 const todayReviewOpts = snap => ({ size: snap.reviewSize, extra: snap.reviewExtra, units: snap.charsStarted ? CHAR_LIST : undefined, script: SU, scriptCtx: scriptKindCtx(), canHear: canHearWord, today: dayToday(), typedOk: typedWordFits, typedSeen: typedWordSeen, typedKindFits, sn: planSn(), typedUnits: TYPED_UNITS });
-const plainReviewOpts = extra => ({ extra, canHear: canHearWord, today: dayToday(), typedOk: typedWordFits, typedSeen: typedWordSeen, typedKindFits, sn: planSn() });
+const plainReviewOpts = extra => ({ size: STORY_FIRST ? sfPace(false).review : undefined, extra, canHear: canHearWord, today: dayToday(), typedOk: typedWordFits, typedSeen: typedWordSeen, typedKindFits, sn: planSn() });
 function todayRender(){
   stopSpeaking();
   todayStepState = null;
@@ -7988,7 +8091,7 @@ function todayRender(){
   // Start today runs exactly this plan, so the line names units only when the plan holds
   // some (a first character day has no unit records yet).
   todayPrep = snap ? { snap, review: g.review ? VC.buildReviewPlan(lw, prog, PACK, todayReviewOpts(snap)) : null } : null;
-  const pk = PATTERNS_ON && g.sentences ? patternPlanCount() : 0;
+  const pk = PATTERNS_ON && g.sentences ? patternPlanCount(STORY_FIRST ? sfPace(false).sentences : 8) : 0;
   const showPlaceHint = !prog.placedOnce;
   const showSoundsHint = HAS_LESSONS && !prog.soundsOpened && !VC.placedPastFirstBucket(prog, WORDS, PACK);
   const readNext = todayReadItem(false);
@@ -8043,7 +8146,7 @@ function todayRender(){
     if(!STORY_FIRST) todayStepState.read = readNext;
     else {
       if(sfStory){ todayStepState.sfStoryPid = sfStory.p.id; todayStepState.sfStoryMode = sfStory.mode; todayStepState.sfStoryWarmup = !!sfStory.warmup; }
-      if(sfLearn){ todayStepState.sfTargetPid = sfLearn.passage ? sfLearn.passage.id : null; todayStepState.sfLearnIds = (sfLearn.words || []).map(w => w.id); }
+      if(sfLearn){ todayStepState.sfTargetPid = sfLearn.passage ? sfLearn.passage.id : null; todayStepState.sfLearnIds = (sfLearn.words || []).map(w => w.id); todayStepState.sfLearnTarget = (sfPace() || SF_CFG).learnSize; }
     }
     todayPrep = null; typedSession.clear(); patternSession.clear(); if(VC.daySessionStart(prog, PACK)) store.save(); todayStep();
   };
@@ -8173,19 +8276,20 @@ function todayStep(){
         });
         // If the learner marked some planned words "I know it" while reading Step 0, pull other
         // unlearned words from the same story first, then top up via storyLearnPlan.
-        if(list.length < SF_CFG.learnSize && targetP){
+        const sfTarget = todayStepState.sfLearnTarget || (sfPace() || SF_CFG).learnSize;
+        if(list.length < sfTarget && targetP){
           const fam = VC.passageFamiliarity(targetP, WORDS, prog, PACK, undefined, CHAR_LIST);
           for(const id of fam.unknownIds){
-            if(list.length >= SF_CFG.learnSize) break;
+            if(list.length >= sfTarget) break;
             const w = WORDS_BY_ID[id];
             if(w && !prog.w[id] && !picked.has(id)){ picked.add(id); list.push(w); }
           }
         }
-        if(list.length < SF_CFG.learnSize){
+        if(list.length < sfTarget){
           const extra = VC.storyLearnPlan(PASSAGE_LIST, WORDS, PACK, prog, CHAR_LIST);
           if(extra && extra.words){
             for(const w of extra.words){
-              if(list.length >= SF_CFG.learnSize) break;
+              if(list.length >= sfTarget) break;
               if(!prog.w[w.id] && !picked.has(w.id)){ picked.add(w.id); list.push(w); }
             }
           }
@@ -8231,16 +8335,19 @@ function todayStep(){
   };
   const doListen = () => {
     const hearable = g.listen ? lw.filter(canHearWord) : [];
-    if(hearable.length){ drill(pickHear(hearable,12).map(hearItem), todayStep, missSummary); return true; }
+    const listenN = STORY_FIRST ? sfPace(false).listen : 12;
+    if(hearable.length){ drill(pickHear(hearable, listenN).map(hearItem), todayStep, missSummary); return true; }
     return false;
   };
   const doRecall = () => {
-    if(g.recall && units){ drill(VC.buildRecallPlan(lw, prog, PACK, RECALL_N, { units, canHear: canHearWord, today: dayToday(), typedOk: typedWordFits, typedSeen: typedWordSeen, typedKindFits, sn: planSn(), typedUnits: TYPED_UNITS }).map(planItem), todayStep, missSummary); return true; }
-    if(g.recall){ drill(VC.buildRecallPlan(lw, prog, PACK, RECALL_N, { canHear: canHearWord, today: dayToday(), typedOk: typedWordFits, typedSeen: typedWordSeen, typedKindFits, sn: planSn() }).map(itemFromPlan), todayStep, missSummary); return true; }
+    const recallN = STORY_FIRST ? sfPace(!!units).recall : RECALL_N;
+    if(g.recall && units){ drill(VC.buildRecallPlan(lw, prog, PACK, recallN, { units, canHear: canHearWord, today: dayToday(), typedOk: typedWordFits, typedSeen: typedWordSeen, typedKindFits, sn: planSn(), typedUnits: TYPED_UNITS }).map(planItem), todayStep, missSummary); return true; }
+    if(g.recall){ drill(VC.buildRecallPlan(lw, prog, PACK, recallN, { canHear: canHearWord, today: dayToday(), typedOk: typedWordFits, typedSeen: typedWordSeen, typedKindFits, sn: planSn() }).map(itemFromPlan), todayStep, missSummary); return true; }
     return false;
   };
   const doSentences = () => {
-    if(g.sentences){ const pi = todayPatternItems(); drill(pickSentences(avail, 8 - pi.length).map(sentenceItemFor).concat(pi), todayStep, missSummary); return true; }
+    const sentN = STORY_FIRST ? sfPace(false).sentences : 8;
+    if(g.sentences){ const pi = todayPatternItems(sentN); drill(pickSentences(avail, Math.max(0, sentN - pi.length)).map(sentenceItemFor).concat(pi), todayStep, missSummary); return true; }
     return false;
   };
   const doRead = titleIdx => {
@@ -9961,4 +10068,4 @@ function legacyFailHTML(why){
 </script>
 </body>
 </html>
-<!--ve-build:882469366-2550544-->
+<!--ve-build:3327631469-2556695-->
