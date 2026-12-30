@@ -3664,7 +3664,7 @@ function progressPosition(prog, pack, words, units, passages){
   const ww = 1 - wu - wp;
   let x = ws.length ? ww * known / ws.length : 0;
   if(us.length){ const cr = charRecs(prog); x += wu * us.filter(u => cr[u.id] && (posKnown(pack, cr[u.id]) || unitDone(cr[u.id], u, pack))).length / us.length; }
-  if(ps.length){ const dn = (prog && isObj(prog.read) && isObj(prog.read.done)) ? prog.read.done : {}; x += wp * ps.filter(p => dn[p.id] && dn[p.id].l).length / ps.length; }
+  if(ps.length){ const dn = (prog && isObj(prog.read) && isObj(prog.read.done)) ? prog.read.done : {}; const sf = storyFirstOn(pack); x += wp * ps.reduce((n, p) => n + (!dn[p.id] ? 0 : dn[p.id].l ? 1 : (sf ? 0.5 : 0)), 0) / ps.length; }
   return Math.max(0, Math.min(1, x));
 }
 // Goal ladder (owner 2026-10-04: the whole-pack bar read 2/10): one goal scoped to levels <= goal.upTo.
@@ -3677,7 +3677,7 @@ function positionOf(prog, pack, ws, us, ps, units, wpOn){
   const wu = us.length ? 0.2 : 0, wp = ps.length && wpOn ? 0.2 : 0;
   let x = ws.length ? (1 - wu - wp) * known / ws.length : 0;
   if(us.length){ const cr = charRecs(prog); x += wu * us.filter(u => cr[u.id] && (posKnown(pack, cr[u.id]) || charTier(cr[u.id].s, pack) !== "pron")).length / us.length; }
-  if(wp){ const dn = (prog && isObj(prog.read) && isObj(prog.read.done)) ? prog.read.done : {}; x += wp * ps.filter(p => dn[p.id] && dn[p.id].l).length / ps.length; }
+  if(wp){ const dn = (prog && isObj(prog.read) && isObj(prog.read.done)) ? prog.read.done : {}; const sf = storyFirstOn(pack); x += wp * ps.reduce((n, p) => n + (!dn[p.id] ? 0 : dn[p.id].l ? 1 : (sf ? 0.5 : 0)), 0) / ps.length; }
   return Math.max(0, Math.min(1, x));
 }
 function goalPosition(prog, pack, goal, words, units, passages){
@@ -7075,7 +7075,7 @@ const sessStore = (() => {
 // while the page is still parsing, when boot resumes. A page built without it falls back to
 // the trailing <!--ve-build--> marker, read once parsing is over; dev mode has neither. A pack
 // fingerprint is added either way.
-const VE_BUILD = "4105175587-2550827";
+const VE_BUILD = "2223503441-2551220";
 const SESSION_PACK_FP = VC.sessionHash(JSON.stringify([PACK, WORDS.map(w => w.id), SENTENCES.length, PASSAGE_LIST.map(p => p.id), CHAR_LIST.length, LESSON_LIST.length]));
 let sessBuildMark = /^__VE_/.test(VE_BUILD) ? null : VE_BUILD;
 function sessionBuild(){
@@ -9742,7 +9742,13 @@ function progressRender(){
   const rl = VC.readingLevels(PASSAGE_LIST, WORDS, PACK, prog), rs = HAS_PASSAGES ? VC.readingStats(PASSAGE_LIST, PACK, prog) : [];
   // Level gate: a waiting level is still the current one (its row carries the note); Learn teaches nothing from it.
   const nn = nextNewSetRaw(), pz = paused(), gate = VC.levelGateHold(WORDS, PACK, prog, CHAR_LIST), knownBw = VC.knownCtx(PACK, CHAR_LIST);
-  const isOpen = lv => { const r = rl.find(x => String(x.lv) === String(lv)); return !!(r && r.unlocked); };
+  const isOpen = lv => {
+    if(STORY_FIRST){
+      const r = rs.find(x => String(x.lv) === String(lv));
+      return lwAll.some(w => String(w.lv) === String(lv)) || !!(r && r.done > 0);
+    }
+    const r = rl.find(x => String(x.lv) === String(lv)); return !!(r && r.unlocked);
+  };
   const pausedAt = lv => pz && nn && String(nn.lv) === String(lv);
   // The anchor level: the highest one open for reading, or the one Learn is teaching now.
   let at = -1;
@@ -9757,7 +9763,7 @@ function progressRender(){
   // row until settled, every level further below folds into one line that opens on a tap (owner 2026-10-07).
   const ci = nn ? Math.max(0, LEVELS.findIndex(lv => String(lv) === String(nn.lv))) : LEVELS.length - 1;
   let lastShown = ci;
-  lvData.forEach((d, i) => { if(d.learned > 0 && i > lastShown) lastShown = i; });
+  lvData.forEach((d, i) => { const r = rs.find(x => String(x.lv) === String(d.lv)); if((d.learned > 0 || (STORY_FIRST && r && r.done > 0)) && i > lastShown) lastShown = i; });
   const low = lvData.filter((d, i) => i < ci - 1 || (i === ci - 1 && VC.levelSettled(d.learned, d.mas)));
   const folded = !all && !pvLow && low.length > 0;
   const lowLine = () => { const L = low.length === 1 ? levelLabel(low[0].lv) : pvRange(levelLabel(low[0].lv), levelLabel(low[low.length - 1].lv));
@@ -9955,4 +9961,4 @@ function legacyFailHTML(why){
 </script>
 </body>
 </html>
-<!--ve-build:954073408-2550151-->
+<!--ve-build:882469366-2550544-->
