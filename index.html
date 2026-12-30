@@ -640,6 +640,13 @@ function typedSynHit(entry, byId, test){
   for(const id of (Array.isArray(entry && entry.typedSyn) ? entry.typedSyn : [])){ const s = byId && byId[id]; if(s && test(s)) return s; }
   return null;
 }
+// Words accepted in a typed sentence cloze (gapType): typedSyn plus any pack-specified gapSyn
+// (e.g. gender-neutral cue language pronouns he/she where the sentence cue omits gender).
+function gapSynHit(entry, byId, test){
+  const ids = [...(Array.isArray(entry && entry.typedSyn) ? entry.typedSyn : []), ...(Array.isArray(entry && entry.gapSyn) ? entry.gapSyn : [])];
+  for(const id of ids){ const s = byId && byId[id]; if(s && test(s)) return s; }
+  return null;
+}
 // Option mix (docs/PACK_SCHEMA.md "optsMix", engine default since the flag collapse; owner 2026-10-02): same-level-first wrong
 // choices near the end of a level are all known words, so a new answer is found by
 // elimination; a learned/unlearned mix let the learner rule out the other familiarity class
@@ -5737,7 +5744,7 @@ function migrateLegacy(pack, legacyMap, oldRecord){
 // ------------------------------------------------------------------ export
 const API = { shuffle, escapeHtml, gloss, firstTwoWords, normKey,
   levelIds, levelIndexMap, levelLabel, setSizeOf, wordsByLevel, nSets,
-  synIds, isSyn, typedSynHit, meaningOpts, wordOpts, gapOpts, sentenceOpts, bareForm, packArticles, articleCut, trailingCut, citationArticles, articleAgreement, visibleArticle, gapGenderOn, GAP_GENDER_MIN, gapChoices, exampleSentences, unitExampleSentences, rubyCovers, highlightParts, searchWords, pronShown, audioSlot, TEST_MIN_WORDS, TEST_MIN_SENTENCES,
+  synIds, isSyn, typedSynHit, gapSynHit, meaningOpts, wordOpts, gapOpts, sentenceOpts, bareForm, packArticles, articleCut, trailingCut, citationArticles, articleAgreement, visibleArticle, gapGenderOn, GAP_GENDER_MIN, gapChoices, exampleSentences, unitExampleSentences, rubyCovers, highlightParts, searchWords, pronShown, audioSlot, TEST_MIN_WORDS, TEST_MIN_SENTENCES,
   targetLang, fontFamilyOf, fontStackOf, lineHeightOf, fontsHref, scriptDisplay, rtlRuns,
   foldAccents, foldLenientLetters, LENIENT_LETTERS, foldGermanAscii, pointingKey, normalizeTyped, typingEnabled, typingLenientFor, acceptTyped,
   surfaces, sharesSurface, samePron,
@@ -7068,7 +7075,7 @@ const sessStore = (() => {
 // while the page is still parsing, when boot resumes. A page built without it falls back to
 // the trailing <!--ve-build--> marker, read once parsing is over; dev mode has neither. A pack
 // fingerprint is added either way.
-const VE_BUILD = "2282410376-2549770";
+const VE_BUILD = "4105175587-2550827";
 const SESSION_PACK_FP = VC.sessionHash(JSON.stringify([PACK, WORDS.map(w => w.id), SENTENCES.length, PASSAGE_LIST.map(p => p.id), CHAR_LIST.length, LESSON_LIST.length]));
 let sessBuildMark = /^__VE_/.test(VE_BUILD) ? null : VE_BUILD;
 function sessionBuild(){
@@ -7570,8 +7577,12 @@ function gapSentence(s, typed){
   const choice = () => { const gc = VC.gapChoices(entry, match, WORDS, PACK, optLike(entry), wordMix(), s); const m = optScript(entry, Object.values(gc.byLabel));
     return { kind:"mc", label: T("qMissingWord", "What's the missing word?"), optsClass:"opts-hero opts-w", html, opts: gc.opts, a: gc.a, optHtml: gapOptsHtml(entry, gc, m), optsT: true }; };
   if(typed && TYPING){
+    const isInflected = VC.normKey(match.text) !== VC.normKey(entry.w);
+    const fitGap = (e, val) => VC.acceptTyped(val, e, PACK, e === entry ? [match.text] : (isInflected ? [...(e.forms || []), ...VC.affixAlts(e.w)] : VC.affixAlts(e.w)), WORDS);
+    const gapHit = val => fitGap(entry, val) ? null : VC.gapSynHit(entry, WORDS_BY_ID, s => fitGap(s, val));
     return Object.assign(base, { kind:"type", label: T("qTypeMissingWord", "Type the missing word"), html,
-      check: val => VC.acceptTyped(val, entry, PACK, [match.text], WORDS),
+      check: val => fitGap(entry, val) || !!gapHit(val),
+      feedback: val => { const s = gapHit(val); return s ? `<div class="diff">${T("alsoRight", "also right: {word} · {gloss}", { word: `<bdi${TA}>${escapeHtml(s.w)}</bdi>`, gloss: glossBrief(VC.gloss(s), 1, 0) }, true)}</div>` : ""; },
       choiceFallback: () => Object.assign({}, base, choice(), { onAnswer: ok => { markSentence(s.id, ok, "gap"); markGapWord(entry.id, ok, typedFallbackKind(ok)); } }) });
   }
   return Object.assign(base, choice());
@@ -9944,4 +9955,4 @@ function legacyFailHTML(why){
 </script>
 </body>
 </html>
-<!--ve-build:3362356845-2549094-->
+<!--ve-build:954073408-2550151-->
